@@ -1,9 +1,14 @@
 import os
+import sys
 import tempfile
 
 import chromadb
 from fastapi.testclient import TestClient
 import pytest
+
+BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BACKEND_DIR not in sys.path:
+    sys.path.insert(0, BACKEND_DIR)
 
 # Force isolated temp Chroma path before importing main
 os.environ.setdefault("CHROMA_DB_PATH", os.path.join(tempfile.gettempdir(), "sb_pytest_chroma"))
