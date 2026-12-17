@@ -26,11 +26,11 @@ interface KnowledgeGraph3DProps {
   nodes: GraphNode[];
   links: GraphLink[];
   activeSourceKeys?: string[];
+  backendOnline?: boolean;
 }
 
 /**
- * Automatically summarizes a chunk's text into a short 2-4 word human-readable topic
- * so you immediately know what each 3D node represents without guessing.
+ * Summarizes a chunk's text into a short 2-4 word topic label for quick visual scanning.
  */
 function summarizeChunkTopic(preview: string, chunkIdx: number): string {
   if (!preview) return `Chunk #${chunkIdx + 1}`;
@@ -54,8 +54,7 @@ function summarizeChunkTopic(preview: string, chunkIdx: number): string {
 
   const stopWords = new Set([
     'the', 'and', 'for', 'with', 'from', 'that', 'this', 'using', 'into', 'over',
-    'through', 'board', 'secondary', 'madhya', 'pradesh', 'india', 'jabalpur',
-    'github', 'linkedin', 'trained', 'developed', 'built', 'taking', 'models',
+    'through', 'are', 'was', 'were', 'have', 'has', 'had', 'will', 'can', 'about',
   ]);
 
   const words = cleaned
@@ -79,10 +78,11 @@ export const KnowledgeGraph3D: React.FC<KnowledgeGraph3DProps> = ({
   nodes,
   links,
   activeSourceKeys = [],
+  backendOnline = false,
 }) => {
   const mountRef = useRef<HTMLDivElement>(null);
   const labelRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
-  const [fps, setFps] = useState<number>(60);
+  const [fps, setFps] = useState<number>(0);
   const [benchmark5k, setBenchmark5k] = useState<boolean>(false);
   const [autoRotate, setAutoRotate] = useState<boolean>(true);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
@@ -102,11 +102,18 @@ export const KnowledgeGraph3D: React.FC<KnowledgeGraph3DProps> = ({
           return { ...n, topic: shortDoc };
         }
         const i = chunkIdxCounter++;
+        const cIdx = n.chunk_index ?? i;
+        // Preserve multi-document clustered coordinates returned by the backend
+        if (docCount > 1 && (n.x !== 0 || n.y !== 0 || n.z !== 0)) {
+          return {
+            ...n,
+            topic: summarizeChunkTopic(n.preview, cIdx),
+          };
+        }
         const total = Math.max(1, chunkItems.length);
         const angle = (i / total) * Math.PI * 2;
         const elevation = ((i % 3) - 1) * 3.4;
         const radius = 9.0;
-        const cIdx = n.chunk_index ?? i;
         return {
           ...n,
           topic: summarizeChunkTopic(n.preview, cIdx),
@@ -125,45 +132,10 @@ export const KnowledgeGraph3D: React.FC<KnowledgeGraph3DProps> = ({
         type: 'document',
         source: 'Demo_RAG_Knowledge.md',
         preview: 'Upload a PDF, MD, or TXT file in the left sidebar to inspect your own document chunks in 3D.',
+        fullText: 'Upload a PDF, MD, or TXT file in the left sidebar to inspect your own document chunks in 3D.',
         x: 0,
         y: 0,
         z: 0,
-      },
-      {
-        id: 'demo_chunk_1',
-        label: 'Chunk #1 (Vector Indexing)',
-        topic: '#1: ChromaDB • 384-Dim Vectors',
-        type: 'chunk',
-        source: 'Demo_RAG_Knowledge.md',
-        chunk_index: 0,
-        preview: 'ChromaDB indexes each text paragraph as a 384-dimensional dense vector using all-MiniLM-L6-v2.',
-        x: 8.5,
-        y: 2.5,
-        z: 0,
-      },
-      {
-        id: 'demo_chunk_2',
-        label: 'Chunk #2 (HNSW Search)',
-        topic: '#2: Sub-150ms HNSW Search',
-        type: 'chunk',
-        source: 'Demo_RAG_Knowledge.md',
-        chunk_index: 1,
-        preview: 'Sub-150ms cosine similarity search retrieves the top-K relevant context chunks for Llama 3 synthesis.',
-        x: -4.5,
-        y: -2.5,
-        z: 7.5,
-      },
-      {
-        id: 'demo_chunk_3',
-        label: 'Chunk #3 (Three.js LOD)',
-        topic: '#3: Three.js • Instanced LOD',
-        type: 'chunk',
-        source: 'Demo_RAG_Knowledge.md',
-        chunk_index: 2,
-        preview: 'THREE.InstancedMesh batches 5,000+ low-poly icosahedron nodes into a single GPU draw call at 60 FPS.',
-        x: -4.5,
-        y: 2.0,
-        z: -7.5,
       },
     ];
   }, [nodes]);
@@ -321,6 +293,7 @@ export const KnowledgeGraph3D: React.FC<KnowledgeGraph3DProps> = ({
               strength: 0.9,
             }));
 
+    const upVec = new THREE.Vector3(0, 1, 0);
     activeLinks.forEach((l, idx) => {
       const s = nodeById.get(l.source);
       const t = nodeById.get(l.target);
@@ -330,7 +303,7 @@ export const KnowledgeGraph3D: React.FC<KnowledgeGraph3DProps> = ({
       const endVec = new THREE.Vector3(t.x, t.y, t.z);
 
       const direction = new THREE.Vector3().subVectors(endVec, startVec);
-      const length = direction.length();
+      const length = Math.max(0.01, direction.length());
       const tubeGeo = new THREE.CylinderGeometry(0.08, 0.08, length, 8);
       const tubeMat = new THREE.MeshBasicMaterial({
         color: 0x818cf8,
@@ -339,7 +312,7 @@ export const KnowledgeGraph3D: React.FC<KnowledgeGraph3DProps> = ({
       });
       const tube = new THREE.Mesh(tubeGeo, tubeMat);
       tube.position.copy(startVec).add(endVec).multiplyScalar(0.5);
-      tube.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction.clone().normalize());
+      tube.quaternion.setFromUnitVectors(upVec, direction.clone().normalize());
       worldGroup.add(tube);
 
       const pulseGeo = new THREE.SphereGeometry(0.28, 12, 12);
@@ -383,13 +356,14 @@ export const KnowledgeGraph3D: React.FC<KnowledgeGraph3DProps> = ({
         latentInstanced.setMatrixAt(i, dummy.matrix);
 
         benchmarkNodes.push({
-          id: `lod_node_${i}`,
-          label: `Synthetic Vector #${i + 1}`,
-          topic: `LOD Vector #${i + 1}`,
+          id: `synthetic_node_${i}`,
+          label: `Synthetic Instance #${i + 1}`,
+          topic: `Instance #${i + 1}`,
           type: 'chunk',
-          source: 'LOD_Stress_Test_5000',
+          source: 'InstancedMesh_Stress_Test_5000',
           chunk_index: i,
-          preview: `Simulated 384-dim vector node #${i + 1} rendered via THREE.InstancedMesh (single GPU draw call at 60 FPS).`,
+          preview: `Synthetic InstancedMesh point #${i + 1} used to benchmark WebGL draw-call batching.`,
+          fullText: `Synthetic InstancedMesh point #${i + 1} used to benchmark WebGL draw-call batching.`,
           x: lx,
           y: ly,
           z: lz,
@@ -427,67 +401,58 @@ export const KnowledgeGraph3D: React.FC<KnowledgeGraph3DProps> = ({
         const dx = e.clientX - prevX;
         const dy = e.clientY - prevY;
         dragDistance += Math.abs(dx) + Math.abs(dy);
+        azimuth -= dx * 0.008;
+        elevation = Math.max(-1.1, Math.min(1.1, elevation + dy * 0.008));
         prevX = e.clientX;
         prevY = e.clientY;
-        azimuth -= dx * 0.007;
-        elevation = Math.max(-Math.PI / 2.4, Math.min(Math.PI / 2.4, elevation + dy * 0.007));
-        return;
-      }
-
-      raycaster.setFromCamera(mouse, camera);
-      const targets = interactiveMeshes.map((item) => item.mesh);
-      const hits = raycaster.intersectObjects(targets, false);
-      if (hits.length > 0) {
-        const found = interactiveMeshes.find((item) => item.mesh === hits[0].object);
-        const nextHoverId = found ? found.node.id : null;
-        if (hoveredNodeIdRef.current !== nextHoverId) {
-          setHoveredNodeId(nextHoverId);
-        }
-        renderer.domElement.style.cursor = 'pointer';
       } else {
-        if (hoveredNodeIdRef.current !== null) {
-          setHoveredNodeId(null);
+        raycaster.setFromCamera(mouse, camera);
+        const hits = raycaster.intersectObjects(
+          interactiveMeshes.map((im) => im.mesh),
+          false
+        );
+        if (hits.length > 0) {
+          const hitObj = hits[0].object;
+          const match = interactiveMeshes.find((im) => im.mesh === hitObj);
+          if (match) {
+            setHoveredNodeId(match.node.id);
+            renderer.domElement.style.cursor = 'pointer';
+            return;
+          }
         }
+        setHoveredNodeId(null);
         renderer.domElement.style.cursor = 'grab';
       }
     };
 
     const onMouseUp = (e: MouseEvent) => {
-      const wasClick = dragDistance < 6;
-      isDragging = false;
+      if (isDragging && dragDistance < 6) {
+        const rect = renderer.domElement.getBoundingClientRect();
+        mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+        mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+        raycaster.setFromCamera(mouse, camera);
 
-      if (!wasClick) return;
-
-      const rect = renderer.domElement.getBoundingClientRect();
-      mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-      mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-      raycaster.setFromCamera(mouse, camera);
-
-      const targets = interactiveMeshes.map((item) => item.mesh);
-      const hits = raycaster.intersectObjects(targets, false);
-      if (hits.length > 0) {
-        const found = interactiveMeshes.find((item) => item.mesh === hits[0].object);
-        if (found) {
-          setSelectedNode(found.node);
-          return;
-        }
-      }
-
-      if (latentInstanced) {
-        const instHits = raycaster.intersectObject(latentInstanced);
-        if (instHits.length > 0 && instHits[0].instanceId !== undefined) {
-          const hitNode = benchmarkNodes[instHits[0].instanceId];
-          if (hitNode) {
-            setSelectedNode(hitNode);
+        const hits = raycaster.intersectObjects(
+          interactiveMeshes.map((im) => im.mesh),
+          false
+        );
+        if (hits.length > 0) {
+          const hitObj = hits[0].object;
+          const match = interactiveMeshes.find((im) => im.mesh === hitObj);
+          if (match) setSelectedNode(match.node);
+        } else if (latentInstanced) {
+          const iHits = raycaster.intersectObject(latentInstanced, false);
+          if (iHits.length > 0 && iHits[0].instanceId !== undefined) {
+            setSelectedNode(benchmarkNodes[iHits[0].instanceId]);
           }
         }
       }
+      isDragging = false;
     };
 
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
-      e.stopPropagation();
-      targetRadius = Math.max(10, Math.min(85, targetRadius + e.deltaY * 0.025));
+      targetRadius = Math.max(9, Math.min(85, targetRadius + e.deltaY * 0.025));
     };
 
     const domElem = renderer.domElement;
@@ -497,14 +462,12 @@ export const KnowledgeGraph3D: React.FC<KnowledgeGraph3DProps> = ({
     domElem.addEventListener('wheel', onWheel, { passive: false });
 
     const updateSize = () => {
-      requestAnimationFrame(() => {
-        if (!container) return;
-        const w = Math.max(container.clientWidth, 320);
-        const h = Math.max(container.clientHeight, 260);
-        camera.aspect = w / h;
-        camera.updateProjectionMatrix();
-        renderer.setSize(w, h);
-      });
+      if (!container) return;
+      const w = Math.max(container.clientWidth, 300);
+      const h = Math.max(container.clientHeight, 250);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
     };
 
     const resizeObserver = new ResizeObserver(updateSize);
@@ -515,12 +478,13 @@ export const KnowledgeGraph3D: React.FC<KnowledgeGraph3DProps> = ({
     let lastFpsTime = performance.now();
     let animId = 0;
     const projVec = new THREE.Vector3();
+    const scaleVec = new THREE.Vector3();
 
     const animate = (now: number) => {
       animId = requestAnimationFrame(animate);
       frameCount++;
       if (now - lastFpsTime >= 1000) {
-        const currentFps = Math.min(60, Math.round((frameCount * 1000) / (now - lastFpsTime)));
+        const currentFps = Math.round((frameCount * 1000) / (now - lastFpsTime));
         setFps((prev) => (prev === currentFps ? prev : currentFps));
         frameCount = 0;
         lastFpsTime = now;
@@ -538,7 +502,8 @@ export const KnowledgeGraph3D: React.FC<KnowledgeGraph3DProps> = ({
         const isCited =
           node.type === 'chunk' && activeKeysRef.current.has(`${node.source}::${node.chunk_index}`);
         const targetScale = isSelected ? 1.38 : isHovered || isCited ? 1.22 : 1.0;
-        mesh.scale.lerp(new THREE.Vector3(targetScale, targetScale, targetScale), 0.15);
+        scaleVec.set(targetScale, targetScale, targetScale);
+        mesh.scale.lerp(scaleVec, 0.15);
         halo.rotation.y = t * (isSelected || isCited ? 1.2 : 0.4);
         halo.rotation.x = t * 0.3;
         (halo.material as THREE.MeshBasicMaterial).color.setHex(
@@ -567,7 +532,6 @@ export const KnowledgeGraph3D: React.FC<KnowledgeGraph3DProps> = ({
 
       renderer.render(scene, camera);
 
-      // Update floating HTML label positions directly via DOM refs (ZERO React re-renders!)
       const w = container.clientWidth || width;
       const h = container.clientHeight || height;
       coreNodes.forEach((n) => {
@@ -603,6 +567,16 @@ export const KnowledgeGraph3D: React.FC<KnowledgeGraph3DProps> = ({
       window.removeEventListener('mouseup', onMouseUp);
       domElem.removeEventListener('wheel', onWheel);
       window.removeEventListener('resize', updateSize);
+      scene.traverse((obj) => {
+        if (obj instanceof THREE.Mesh || obj instanceof THREE.Line || obj instanceof THREE.InstancedMesh) {
+          obj.geometry?.dispose();
+          if (Array.isArray(obj.material)) {
+            obj.material.forEach((m) => m.dispose());
+          } else {
+            obj.material?.dispose();
+          }
+        }
+      });
       renderer.dispose();
     };
   }, [coreNodes, links, benchmark5k]);
@@ -616,13 +590,15 @@ export const KnowledgeGraph3D: React.FC<KnowledgeGraph3DProps> = ({
       <div className="shrink-0 flex flex-wrap justify-between items-center gap-2 px-3.5 py-2.5 bg-black/80 border-b border-white/10 z-20">
         <div className="flex items-center gap-2">
           <Gauge size={15} className="text-emerald-400" />
-          <span className="text-xs font-mono text-emerald-400 font-bold">{fps} FPS</span>
+          <span className="text-xs font-mono text-emerald-400 font-bold">
+            {fps > 0 ? `${fps} FPS` : '-- FPS'}
+          </span>
           <span className="text-white/20">|</span>
           <Layers size={14} className="text-purple-400" />
           <span className="text-xs text-gray-200 font-medium">
             {benchmark5k
-              ? `5,000 LOD Vectors + ${coreNodes.length} Core Nodes`
-              : `${docCount} Doc Hub • ${chunkCount} Semantic Chunks`}
+              ? `5,000 Synthetic Instances + ${coreNodes.length} Core Nodes`
+              : `${docCount} Doc Hub • ${chunkCount} Chunks`}
           </span>
         </div>
 
@@ -636,7 +612,7 @@ export const KnowledgeGraph3D: React.FC<KnowledgeGraph3DProps> = ({
             }`}
           >
             <Sparkles size={13} className={benchmark5k ? 'text-yellow-300' : 'text-purple-400'} />
-            {benchmark5k ? 'Exit 5,000-Node Stress Test' : '5,000-Node LOD Stress Test'}
+            {benchmark5k ? 'Exit 5,000-Node Benchmark' : '5,000-Node InstancedMesh Benchmark'}
           </button>
 
           <button
@@ -690,7 +666,7 @@ export const KnowledgeGraph3D: React.FC<KnowledgeGraph3DProps> = ({
         })}
       </div>
 
-      {/* 3D Viewport + Hardware-Accelerated DOM-Ref Labels (0 React Re-Renders) */}
+      {/* 3D Viewport + Hardware-Accelerated DOM-Ref Labels */}
       <div className="relative flex-1 min-h-0 w-full overflow-hidden">
         <div ref={mountRef} className="w-full h-full cursor-grab active:cursor-grabbing" />
 
@@ -712,7 +688,7 @@ export const KnowledgeGraph3D: React.FC<KnowledgeGraph3DProps> = ({
                 onMouseLeave={() => setHoveredNodeId(null)}
                 title={node.preview}
                 style={{ opacity: 0, willChange: 'transform' }}
-                className={` absolute top-0 left-0 px-2.5 py-1 rounded-lg text-[11px] font-medium border backdrop-blur-md transition-colors cursor-pointer whitespace-nowrap shadow-lg flex items-center gap-1 ${
+                className={`absolute top-0 left-0 px-2.5 py-1 rounded-lg text-[11px] font-medium border backdrop-blur-md transition-colors cursor-pointer whitespace-nowrap shadow-lg flex items-center gap-1 ${
                   isSel
                     ? 'bg-amber-500/30 border-amber-300 text-white font-bold ring-2 ring-amber-400/50'
                     : isCited
@@ -754,7 +730,12 @@ export const KnowledgeGraph3D: React.FC<KnowledgeGraph3DProps> = ({
 
             <div className="flex items-center gap-3 text-[11px] font-mono text-gray-400">
               <span className="flex items-center gap-1 text-emerald-300">
-                <Cpu size={12} /> 384-dim MiniLM-L6-v2
+                <Cpu size={12} />{' '}
+                {selectedNode.source === 'InstancedMesh_Stress_Test_5000'
+                  ? 'Synthetic Benchmark Point'
+                  : backendOnline
+                  ? '384-dim MiniLM-L6-v2 (ChromaDB)'
+                  : 'Browser TF-IDF Fallback'}
               </span>
               <span className="flex items-center gap-1 text-purple-300">
                 <Compass size={12} /> 3D({selectedNode.x}, {selectedNode.y}, {selectedNode.z})
@@ -762,9 +743,11 @@ export const KnowledgeGraph3D: React.FC<KnowledgeGraph3DProps> = ({
             </div>
           </div>
 
-          <div className="bg-white/5 border border-white/10 rounded-xl p-2.5 text-xs text-gray-200 leading-relaxed max-h-20 overflow-y-auto custom-scrollbar font-sans">
-            <span className="text-purple-300 font-semibold mr-1.5">Full Chunk Text in ChromaDB:</span>
-            "{selectedNode.preview}"
+          <div className="bg-white/5 border border-white/10 rounded-xl p-2.5 text-xs text-gray-200 leading-relaxed max-h-24 overflow-y-auto custom-scrollbar font-sans">
+            <span className="text-purple-300 font-semibold mr-1.5">
+              {backendOnline ? 'Indexed Chunk Text:' : 'Chunk Text:'}
+            </span>
+            "{selectedNode.fullText || selectedNode.preview}"
           </div>
         </div>
       )}

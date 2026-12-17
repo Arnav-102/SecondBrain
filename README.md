@@ -1,36 +1,61 @@
-# Second Brain — Offline RAG & 3D Knowledge Graph 🧠
+# Second Brain — Document RAG & 3D Knowledge Graph
 
-[![Launch 24/7 Live Web App](https://img.shields.io/badge/%F0%9F%9A%80_Launch_Live_Web_App-arnav--102.github.io%2FSecondBrain-8a2be2?style=for-the-badge)](https://arnav-102.github.io/SecondBrain/)
-[![Open Local Dev UI](https://img.shields.io/badge/%F0%9F%92%BB_Local_Dev_UI-localhost%3A5173-4169e1?style=for-the-badge)](http://localhost:5173/)
-[![FastAPI Swagger Docs](https://img.shields.io/badge/%E2%9A%A1_FastAPI_Swagger-127.0.0.1%3A8000%2Fdocs-10b981?style=for-the-badge)](http://127.0.0.1:8000/docs)
+[![Launch 24/7 Live Web App](https://img.shields.io/badge/Launch_Live_Demo-arnav--102.github.io%2FSecondBrain-8a2be2?style=for-the-badge)](https://arnav-102.github.io/SecondBrain/)
 
-A full-stack **Retrieval-Augmented Generation (RAG)** knowledge assistant with an interactive **Three.js 3D Knowledge Graph**. It chunks `.pdf`, `.md`, and `.txt` documents locally, indexes 384-dimensional dense embeddings in **ChromaDB** (`all-MiniLM-L6-v2`) with **sub-150ms vector retrieval**, and visualizes semantic relationships across **5,000+ vector nodes at 60 FPS** using `THREE.InstancedMesh` Level-of-Detail (LOD) rendering.
+A full-stack **Retrieval-Augmented Generation (RAG)** web assistant with an interactive **Three.js 3D document graph**. It chunks `.pdf`, `.md`, and `.txt` files at word boundaries, indexes 384-dimensional dense embeddings (`all-MiniLM-L6-v2`) in **ChromaDB** using HNSW cosine distance, and optionally grounds **Groq LLM** responses with clickable source-chunk citations.
 
 ---
 
-## 🌐 Instant Live Demo (Zero Setup Required)
+## Architecture & Operating Modes
 
-Click **[🚀 Launch Live Web App (`https://arnav-102.github.io/SecondBrain/`)](https://arnav-102.github.io/SecondBrain/)** above to run the interactive 3D Knowledge Graph and RAG Assistant directly in your browser 24/7—even when your local server is turned off!
-
-- **If your local FastAPI backend (`127.0.0.1:8000`) is running:** It connects to your local **ChromaDB + Groq LLM** pipeline.
-- **If opened from GitHub Pages on any laptop/phone (serverless):** It automatically uses its built-in **Browser-Native Vector Search & Pre-Indexed Portfolio Knowledge Base**, so you can orbit the 3D graph, run the **5,000-Node LOD Stress Test at 60 FPS**, upload files, and query the RAG chat anywhere!
-
----
-
-## 💻 Local Full-Stack Launch (`start_demo.bat`)
-
-To launch both the local FastAPI backend (`:8000`) and React + Three.js frontend (`:5173`) on your Windows PC:
-
-1. Double-click **`start_demo.bat`** in your local `D:\second-brain-web` folder *(or run `.\start_demo.bat` in PowerShell)*.
-2. Inside the web UI, click the **`🔄 Fresh Demo`** button in the top-right header anytime to reset the chat history and re-center the 3D Knowledge Graph.
+1. **Local Full-Stack Mode (`FastAPI + ChromaDB + Groq`):**
+   - **Ingestion (`POST /upload`):** Sanitizes filenames, enforces a `10 MiB` file cap, parses PDFs with `pypdf`, splits text with validated word-boundary chunking (`chunk_size=1000`, `overlap=200`), and indexes vectors into a cosine-configured ChromaDB collection (`hnsw:space=cosine`).
+   - **Retrieval & Synthesis (`POST /chat`):** Queries ChromaDB for top-4 matching chunks, returns true cosine similarity (`1 - distance`) and retrieval latency (`time.perf_counter()`), and passes retrieved chunks to Groq (`llama-3.3-70b-versatile` primary + model fallbacks) when `GROQ_API_KEY` is configured in `backend/.env`. Returns retrieved passages directly when no API key is set.
+   - **Security Posture:** Binds strictly to `127.0.0.1` by default, restricts CORS to an explicit origin allowlist (`ALLOWED_ORIGINS`), and never exposes backend `.env` credentials over HTTP.
+2. **Standalone GitHub Pages Fallback (`Browser PDF.js + TF-IDF`):**
+   - When opened without a local FastAPI backend (`https://arnav-102.github.io/SecondBrain/`), uploaded `.pdf`, `.md`, and `.txt` files are parsed directly in-browser via Mozilla **PDF.js** and ranked via **TF-IDF cosine similarity** (zero external server required; optional user-supplied Groq key stays strictly in the browser).
+3. **Interactive 3D Knowledge Graph (`React 19 + TypeScript + Three.js`):**
+   - Renders document hubs, chunk nodes, and animated connection pulses with clickable source-to-node highlighting, plus a toggleable `5,000-Node InstancedMesh Benchmark` to inspect single-draw-call GPU instancing framerate.
 
 ---
 
-## 🚀 Architecture & Engineering Highlights
+## Offline Retrieval Benchmark (`backend/eval_rag.py`)
 
-- **Interactive 3D Knowledge Graph (`Three.js` + `React 19`):**
-  - Visualizes parent **Document Hubs** and extracted **ChromaDB Vector Chunks** in 3D space with animated synaptic data pulses and auto-extracted topic badges.
-  - **5,000+ Node LOD Stress Test (`60 FPS`):** Uses `THREE.InstancedMesh` and low-poly icosahedron Level-of-Detail (LOD) geometry to render 5,000+ 3D objects in a **single WebGL draw call** while maintaining a locked 60 FPS.
-- **Sub-150ms Local Vector Retrieval (`ChromaDB` + `FastAPI`):**
-  - Pre-warms the `all-MiniLM-L6-v2` ONNX embedding model in RAM at startup so HNSW cosine-similarity lookups execute in **`15–45 ms`**.
-  - Supports `.pdf`, `.md` (Markdown), and `.txt` ingestion with real-time chunk telemetry and clickable `🎯` source citations that highlight the exact cited chunks in the 3D graph.
+Measured reproducibly on CPU (`Windows`, Python `3.13`, `chromadb 1.5.9`, `all-MiniLM-L6-v2` 384-dim ONNX) across a **1,000-chunk** synthetic multi-topic corpus (`20` labeled engineering topics, `20` evaluation queries after 1 warmup query):
+
+| Metric | Measured Result |
+|---|---|
+| Corpus Size | `1,000` chunks (`hnsw:space = cosine`) |
+| Index Build Time | `73.14 s` |
+| Recall@1 | `1.000` (`20/20`) |
+| Recall@3 | `1.000` (`20/20`) |
+| MRR@3 | `1.000` |
+| p50 Query Latency (embed + HNSW lookup) | `322.24 ms` |
+| p95 Query Latency (embed + HNSW lookup) | `348.96 ms` |
+
+Reproduce locally:
+```bash
+cd backend
+python eval_rag.py
+```
+
+---
+
+## Local Setup & Running Tests
+
+```bash
+# 1. Backend
+cd backend
+python -m venv venv
+# Windows: .\venv\Scripts\activate  |  macOS/Linux: source venv/bin/activate
+pip install -r requirements-dev.txt
+cp .env.example .env   # optional: add GROQ_API_KEY
+pytest tests -v
+uvicorn main:app --host 127.0.0.1 --port 8000 --reload
+
+# 2. Frontend
+cd frontend
+npm install
+npm run dev
+npm run build
+```

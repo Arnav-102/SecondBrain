@@ -33,8 +33,5 @@ if (-not (Test-Path "venv")) {
 Write-Host "Installing dependencies... (strictly inside D drive)"
 pip install -r requirements.txt
 
-# --- IMPORTANT: SET YOUR GROQ API KEY HERE ---
-$env:GROQ_API_KEY="YOUR_GROQ_API_KEY_HERE"
-
-Write-Host "Starting backend..."
-uvicorn main:app --reload
+Write-Host "Starting backend on http://127.0.0.1:8000 (reads GROQ_API_KEY from backend/.env if present)..."
+uvicorn main:app --host 127.0.0.1 --port 8000 --reload

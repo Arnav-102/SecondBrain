@@ -3,6 +3,8 @@
 backend/.env
 backend/venv/
 backend/chroma_db/
-backend/__pycache__/
+__pycache__/
+.pytest_cache/
+*.pyc
 frontend/node_modules/
 frontend/dist/

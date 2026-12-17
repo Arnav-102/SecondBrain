@@ -1,90 +1,112 @@
+import hashlib
+import math
 import os
+import tempfile
 import time
 import uuid
-import math
-import hashlib
 
-# Force all model/embedding/temp caches onto D: drive (never touch C: drive)
+# Force all model/embedding/temp caches onto D: drive on Windows when available
 if os.name == "nt" and os.path.exists("D:\\"):
     _cache_root = "D:\\second-brain-web-cache"
     os.makedirs(f"{_cache_root}\\temp", exist_ok=True)
     os.makedirs(f"{_cache_root}\\huggingface", exist_ok=True)
     os.makedirs(f"{_cache_root}\\chroma", exist_ok=True)
     os.makedirs(f"{_cache_root}\\userprofile\\.cache", exist_ok=True)
-    os.environ["TEMP"] = f"{_cache_root}\\temp"
-    os.environ["TMP"] = f"{_cache_root}\\temp"
-    os.environ["HF_HOME"] = f"{_cache_root}\\huggingface"
-    os.environ["CHROMA_CACHE_DIR"] = f"{_cache_root}\\chroma"
-    os.environ["USERPROFILE"] = f"{_cache_root}\\userprofile"
-    os.environ["HOME"] = f"{_cache_root}\\userprofile"
+    os.environ.setdefault("TEMP", f"{_cache_root}\\temp")
+    os.environ.setdefault("TMP", f"{_cache_root}\\temp")
+    os.environ.setdefault("HF_HOME", f"{_cache_root}\\huggingface")
+    os.environ.setdefault("CHROMA_CACHE_DIR", f"{_cache_root}\\chroma")
+    os.environ.setdefault("USERPROFILE", f"{_cache_root}\\userprofile")
+    os.environ.setdefault("HOME", f"{_cache_root}\\userprofile")
 
-import PyPDF2
-from fastapi import FastAPI, UploadFile, File, HTTPException, Request, Response
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
 import chromadb
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from groq import Groq
+from pydantic import BaseModel
+from pypdf import PdfReader
 import uvicorn
 
-# Load .env file manually if present so python-dotenv is optional
-env_path = os.path.join(os.path.dirname(__file__), ".env")
-if os.path.exists(env_path):
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MiB limit per uploaded file
+ALLOWED_EXTENSIONS = (".pdf", ".txt", ".md")
+DEFAULT_COLLECTION_NAME = "second_brain_docs_cosine"
+GROQ_MODELS = [
+    "llama-3.3-70b-versatile",
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+    "qwen/qwen3.8-27b",
+]
+
+
+def load_env_once() -> None:
+    """Load backend/.env variables once at startup without overwriting OS env."""
+    env_path = os.path.join(os.path.dirname(__file__), ".env")
+    if not os.path.exists(env_path):
+        return
     with open(env_path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
+        for raw_line in f:
+            line = raw_line.strip()
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+                val = v.strip().strip('"').strip("'")
+                if val:
+                    os.environ.setdefault(k.strip(), val)
+
+
+load_env_once()
+
+DEFAULT_ALLOWED_ORIGINS = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "https://arnav-102.github.io",
+]
+_raw_origins = os.environ.get("ALLOWED_ORIGINS", "")
+ALLOWED_ORIGINS = [o.strip() for o in _raw_origins.split(",") if o.strip()] or DEFAULT_ALLOWED_ORIGINS
 
 app = FastAPI(title="Second Brain RAG API")
-
-# Configure CORS + Chrome Private Network Access (allows https://arnav-102.github.io to call http://127.0.0.1:8000)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type"],
 )
 
-
-@app.middleware("http")
-async def add_private_network_access_header(request: Request, call_next):
-    if request.method == "OPTIONS" and request.headers.get("access-control-request-private-network") == "true":
-        resp = Response(status_code=204)
-        resp.headers["Access-Control-Allow-Origin"] = "*"
-        resp.headers["Access-Control-Allow-Methods"] = "*"
-        resp.headers["Access-Control-Allow-Headers"] = "*"
-        resp.headers["Access-Control-Allow-Private-Network"] = "true"
-        return resp
-    response = await call_next(request)
-    response.headers["Access-Control-Allow-Private-Network"] = "true"
-    return response
-
-# Initialize ChromaDB (Persistent local storage)
-chroma_client = chromadb.PersistentClient(path="./chroma_db")
-collection = chroma_client.get_or_create_collection(name="second_brain_docs")
-
-# Warm up the ONNX MiniLM-L6-v2 embedding model in RAM at startup so every user query runs in <50ms
-try:
-    if collection.count() > 0:
-        collection.query(query_texts=["warmup"], n_results=1)
-except Exception:
-    pass
+_chroma_db_path = os.environ.get(
+    "CHROMA_DB_PATH",
+    os.path.join(os.path.dirname(__file__), "chroma_db"),
+)
+chroma_client = chromadb.PersistentClient(path=_chroma_db_path)
 
 
-def get_groq_client() -> Groq:
-    # Re-read .env on each call so pasting GROQ_API_KEY works immediately without server restart
-    if os.path.exists(env_path):
-        with open(env_path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    k, v = line.split("=", 1)
-                    val = v.strip().strip('"').strip("'")
-                    if val:
-                        os.environ[k.strip()] = val
-    return Groq(api_key=os.environ.get("GROQ_API_KEY", ""))
+def create_cosine_collection(client, name: str = DEFAULT_COLLECTION_NAME):
+    """Return a ChromaDB collection configured with HNSW cosine distance."""
+    return client.get_or_create_collection(
+        name=name,
+        metadata={"hnsw:space": "cosine"},
+    )
+
+
+collection = create_cosine_collection(chroma_client)
+
+
+def warmup_embeddings() -> None:
+    """Pre-warm the ONNX embedding model in RAM when documents already exist."""
+    try:
+        if collection.count() > 0:
+            collection.query(query_texts=["warmup"], n_results=1)
+    except Exception:
+        pass
+
+
+warmup_embeddings()
+
+
+def get_groq_client() -> Groq | None:
+    api_key = os.environ.get("GROQ_API_KEY", "").strip()
+    if not api_key:
+        return None
+    return Groq(api_key=api_key)
 
 
 class ChatRequest(BaseModel):
@@ -92,26 +114,47 @@ class ChatRequest(BaseModel):
 
 
 def extract_text_from_pdf(file_path: str) -> str:
-    text = ""
-    with open(file_path, "rb") as f:
-        reader = PyPDF2.PdfReader(f)
-        for page in reader.pages:
-            page_text = page.extract_text()
-            if page_text:
-                text += page_text + "\n"
-    return text
+    """Extract text content from all pages of a PDF file using pypdf."""
+    reader = PdfReader(file_path)
+    parts: list[str] = []
+    for page in reader.pages:
+        page_text = page.extract_text()
+        if page_text:
+            parts.append(page_text)
+    return "\n".join(parts)
 
 
 def chunk_text(text: str, chunk_size: int = 1000, overlap: int = 200) -> list[str]:
-    text = text.strip()
-    if not text:
+    """Split text into overlapping word-boundary-aware chunks."""
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be a positive integer.")
+    if overlap < 0 or overlap >= chunk_size:
+        raise ValueError("overlap must satisfy 0 <= overlap < chunk_size.")
+
+    cleaned = " ".join(text.split())
+    if not cleaned:
         return []
-    chunks = []
+
+    chunks: list[str] = []
     start = 0
-    while start < len(text):
-        end = start + chunk_size
-        chunks.append(text[start:end])
-        start += chunk_size - overlap
+    total_len = len(cleaned)
+    min_split = max(1, int(chunk_size * 0.7))
+
+    while start < total_len:
+        end = min(total_len, start + chunk_size)
+        if end < total_len:
+            space_idx = cleaned.rfind(" ", start + min_split, end)
+            if space_idx > start:
+                end = space_idx
+
+        piece = cleaned[start:end].strip()
+        if piece:
+            chunks.append(piece)
+
+        if end >= total_len:
+            break
+        start = max(start + 1, end - overlap)
+
     return chunks
 
 
@@ -121,24 +164,23 @@ def health_check():
         "status": "ok",
         "message": "Second Brain RAG API is running.",
         "documents_indexed": collection.count(),
+        "distance_metric": "cosine",
     }
 
 
-@app.get("/sync-key")
-def sync_local_groq_key(request: Request):
-    """Allow local browser on 127.0.0.1 to cache GROQ_API_KEY in localStorage for serverless GitHub Pages demos."""
-    client_host = request.client.host if request.client else ""
-    if client_host not in ("127.0.0.1", "::1", "localhost"):
-        raise HTTPException(status_code=403, detail="Loopback access only")
-    groq_client = get_groq_client()
-    return {"groq_api_key": groq_client.api_key or ""}
-
-
 @app.get("/documents")
-def list_documents():
-    """Return distinct uploaded documents and their chunk counts from ChromaDB."""
+def list_documents(
+    limit: int = Query(default=200, ge=1, le=2000),
+    offset: int = Query(default=0, ge=0),
+):
+    """Return distinct indexed documents and chunk counts with pagination."""
     try:
-        data = collection.get(include=["metadatas", "documents"])
+        total_chunks = collection.count()
+        data = collection.get(
+            include=["metadatas", "documents"],
+            limit=limit,
+            offset=offset,
+        )
         metadatas = data.get("metadatas") or []
         documents = data.get("documents") or []
         doc_map: dict[str, dict] = {}
@@ -150,6 +192,7 @@ def list_documents():
                 doc_map[src] = {"name": src, "chunks": 0, "chars": 0}
             doc_map[src]["chunks"] += 1
             doc_map[src]["chars"] += len(doc_text or "")
+
         result = []
         for src, info in doc_map.items():
             kb = max(0.1, round(info["chars"] / 1024, 1))
@@ -158,26 +201,40 @@ def list_documents():
                 "chunks": info["chunks"],
                 "size": f"{kb} KB ({info['chunks']} chunks)",
             })
-        return {"documents": result, "total_chunks": len(metadatas)}
+        return {
+            "documents": result,
+            "total_chunks": total_chunks,
+            "limit": limit,
+            "offset": offset,
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/upload")
 async def upload_document(file: UploadFile = File(...)):
-    allowed_exts = (".pdf", ".txt", ".md")
-    if not file.filename or not file.filename.lower().endswith(allowed_exts):
+    safe_name = os.path.basename((file.filename or "").strip())
+    if not safe_name or safe_name in (".", "..") or not safe_name.lower().endswith(ALLOWED_EXTENSIONS):
         raise HTTPException(
             status_code=400,
-            detail="Only PDF, TXT, and Markdown (.md) files are supported.",
+            detail="Only valid PDF, TXT, and Markdown (.md) filenames are supported.",
         )
 
-    temp_path = f"temp_{uuid.uuid4().hex[:8]}_{file.filename}"
+    raw_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Uploaded file exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit.",
+        )
+
+    ext = os.path.splitext(safe_name)[1].lower()
+    tmp_dir = tempfile.gettempdir()
+    temp_path = os.path.join(tmp_dir, f"sb_{uuid.uuid4().hex[:8]}{ext}")
     try:
         with open(temp_path, "wb") as buffer:
-            buffer.write(await file.read())
+            buffer.write(raw_bytes)
 
-        if file.filename.lower().endswith(".pdf"):
+        if ext == ".pdf":
             text = extract_text_from_pdf(temp_path)
         else:
             with open(temp_path, "r", encoding="utf-8", errors="ignore") as f:
@@ -187,30 +244,24 @@ async def upload_document(file: UploadFile = File(...)):
         if not chunks:
             return {"status": "error", "message": "No readable text found in document."}
 
-        # Remove older chunks of the same filename before re-indexing
         try:
-            collection.delete(where={"source": file.filename})
+            collection.delete(where={"source": safe_name})
         except Exception:
             pass
 
-        ids = [f"{file.filename}_{i}_{uuid.uuid4().hex[:8]}" for i in range(len(chunks))]
-        metadatas = [{"source": file.filename, "chunk_index": i} for i in range(len(chunks))]
+        ids = [f"{safe_name}_{i}_{uuid.uuid4().hex[:8]}" for i in range(len(chunks))]
+        metadatas = [{"source": safe_name, "chunk_index": i} for i in range(len(chunks))]
 
         t0 = time.perf_counter()
-        collection.add(
-            documents=chunks,
-            metadatas=metadatas,
-            ids=ids,
-        )
+        collection.add(documents=chunks, metadatas=metadatas, ids=ids)
         embed_ms = round((time.perf_counter() - t0) * 1000, 1)
 
         return {
             "status": "success",
-            "filename": file.filename,
+            "filename": safe_name,
             "chunks_processed": len(chunks),
             "embed_latency_ms": embed_ms,
         }
-
     finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
@@ -218,18 +269,29 @@ async def upload_document(file: UploadFile = File(...)):
 
 @app.delete("/documents/{filename}")
 def delete_document(filename: str):
+    safe_name = os.path.basename(filename.strip())
+    if not safe_name or safe_name in (".", ".."):
+        raise HTTPException(status_code=400, detail="Invalid filename.")
     try:
-        collection.delete(where={"source": filename})
-        return {"status": "success", "message": f"Deleted {filename} from knowledge base"}
+        collection.delete(where={"source": safe_name})
+        return {"status": "success", "message": f"Deleted {safe_name} from knowledge base"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/graph")
-def get_knowledge_graph():
-    """Return 3D coordinates and links for indexed documents and chunks in ChromaDB."""
+def get_knowledge_graph(
+    limit: int = Query(default=250, ge=1, le=2000),
+    offset: int = Query(default=0, ge=0),
+):
+    """Return paginated 3D layout coordinates and links for indexed chunks."""
     try:
-        data = collection.get(include=["metadatas", "documents"])
+        total_chunks = collection.count()
+        data = collection.get(
+            include=["metadatas", "documents"],
+            limit=limit,
+            offset=offset,
+        )
         ids = data.get("ids") or []
         metadatas = data.get("metadatas") or []
         documents = data.get("documents") or []
@@ -237,31 +299,31 @@ def get_knowledge_graph():
         nodes = []
         links = []
         doc_hubs: dict[str, str] = {}
+        hub_coords: dict[str, tuple[float, float, float]] = {}
 
-        # Group by source document
         sources = sorted(list({m.get("source", "Unknown") for m in metadatas if m}))
         num_sources = max(1, len(sources))
 
         for s_idx, src in enumerate(sources):
             angle = (2 * math.pi * s_idx) / num_sources
             radius = 18.0 if num_sources > 1 else 0.0
-            hx = radius * math.cos(angle)
-            hz = radius * math.sin(angle)
-            hy = ((s_idx % 3) - 1) * 6.0 if num_sources > 1 else 0.0
+            hx = round(radius * math.cos(angle), 2)
+            hz = round(radius * math.sin(angle), 2)
+            hy = round(((s_idx % 3) - 1) * 6.0 if num_sources > 1 else 0.0, 2)
             hub_id = f"doc::{src}"
             doc_hubs[src] = hub_id
+            hub_coords[src] = (hx, hy, hz)
             nodes.append({
                 "id": hub_id,
                 "label": src,
                 "type": "document",
                 "source": src,
                 "preview": f"Source Document: {src}",
-                "x": round(hx, 2),
-                "y": round(hy, 2),
-                "z": round(hz, 2),
+                "x": hx,
+                "y": hy,
+                "z": hz,
             })
 
-        # Connect document hubs to each other in a ring
         if len(sources) > 1:
             for i in range(len(sources)):
                 links.append({
@@ -270,36 +332,36 @@ def get_knowledge_graph():
                     "strength": 0.4,
                 })
 
-        # Add chunk nodes clustered around their parent document hub
         for idx, (cid, meta, doc_text) in enumerate(zip(ids, metadatas, documents)):
             if not meta:
                 continue
             src = meta.get("source", "Unknown")
             c_idx = meta.get("chunk_index", idx)
             hub_id = doc_hubs.get(src)
+            px, py, pz = hub_coords.get(src, (0.0, 0.0, 0.0))
 
-            # Deterministic 3D offset from hash of content
+            # Deterministic local offset around parent document hub
             h = int(hashlib.md5(cid.encode("utf-8")).hexdigest()[:8], 16)
             theta = (h % 360) * (math.pi / 180.0)
             phi = ((h >> 8) % 180) * (math.pi / 180.0)
             r = 4.0 + ((h >> 16) % 70) / 10.0
 
-            parent = next((n for n in nodes if n["id"] == hub_id), {"x": 0, "y": 0, "z": 0})
-            cx = parent["x"] + r * math.sin(phi) * math.cos(theta)
-            cy = parent["y"] + r * math.cos(phi)
-            cz = parent["z"] + r * math.sin(phi) * math.sin(theta)
+            cx = round(px + r * math.sin(phi) * math.cos(theta), 2)
+            cy = round(py + r * math.cos(phi), 2)
+            cz = round(pz + r * math.sin(phi) * math.sin(theta), 2)
 
-            snippet = (doc_text or "").strip().replace("\n", " ")[:180]
+            cleaned = (doc_text or "").strip().replace("\n", " ")
             nodes.append({
                 "id": cid,
                 "label": f"{src} #{c_idx + 1}",
                 "type": "chunk",
                 "source": src,
                 "chunk_index": c_idx,
-                "preview": snippet,
-                "x": round(cx, 2),
-                "y": round(cy, 2),
-                "z": round(cz, 2),
+                "preview": cleaned[:240],
+                "fullText": cleaned,
+                "x": cx,
+                "y": cy,
+                "z": cz,
             })
 
             if hub_id:
@@ -309,14 +371,23 @@ def get_knowledge_graph():
                     "strength": 0.8,
                 })
 
-        return {"nodes": nodes, "links": links, "total_chunks": len(ids)}
+        return {
+            "nodes": nodes,
+            "links": links,
+            "total_chunks": total_chunks,
+            "limit": limit,
+            "offset": offset,
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/chat")
 def chat_with_brain(request: ChatRequest):
-    # 1. Measure vector retrieval latency (<150ms target)
+    query = request.message.strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Message must not be empty.")
+
     t_start = time.perf_counter()
     total_docs = collection.count()
     sources_out = []
@@ -325,7 +396,7 @@ def chat_with_brain(request: ChatRequest):
     if total_docs > 0:
         n_res = min(4, total_docs)
         results = collection.query(
-            query_texts=[request.message],
+            query_texts=[query],
             n_results=n_res,
             include=["documents", "metadatas", "distances"],
         )
@@ -336,7 +407,8 @@ def chat_with_brain(request: ChatRequest):
         for doc_text, meta, dist in zip(docs, metas, dists):
             src_name = (meta or {}).get("source", "Document")
             c_idx = (meta or {}).get("chunk_index", 0)
-            similarity = max(0, min(99, round((1 / (1 + max(0.0, float(dist)))) * 100)))
+            cosine_sim = max(0.0, min(1.0, 1.0 - float(dist)))
+            similarity = round(cosine_sim * 100, 1)
             context_parts.append(f"[Source: {src_name}, Chunk #{c_idx + 1}]\n{doc_text}")
             sources_out.append({
                 "source": src_name,
@@ -345,54 +417,48 @@ def chat_with_brain(request: ChatRequest):
                 "snippet": (doc_text or "").strip().replace("\n", " ")[:260],
             })
 
-    retrieval_ms = round((time.perf_counter() - t_start) * 1000, 1)
+    retrieval_ms = round((time.perf_counter() - t_start) * 1000, 2)
     context = "\n\n".join(context_parts)
 
     groq_client = get_groq_client()
-    if not groq_client.api_key:
+    if groq_client is None:
         if sources_out:
             bullets = "\n\n".join(
-                f"- **Chunk #{s['chunk_index'] + 1}** (`{s['similarity']}%` semantic match from `{s['source']}`):\n  > {s['snippet']}..."
+                f"- **Chunk #{s['chunk_index'] + 1}** (`{s['similarity']}%` cosine similarity from `{s['source']}`):\n  > {s['snippet']}..."
                 for s in sources_out[:3]
             )
             return {
                 "reply": (
-                    f"**[Offline ChromaDB Vector Search — `{retrieval_ms} ms`]**\n\n"
-                    f"Here are the top matching passages retrieved from your knowledge base "
-                    f"*(add `GROQ_API_KEY` in `backend/.env` to enable Llama 3 AI summarization)*:\n\n"
+                    f"**[Local ChromaDB Cosine Retrieval — `{retrieval_ms} ms`]**\n\n"
+                    f"Top matching passages retrieved from your knowledge base "
+                    f"*(set `GROQ_API_KEY` in `backend/.env` to enable Groq LLM synthesis)*:\n\n"
                     f"{bullets}"
                 ),
                 "retrieval_latency_ms": retrieval_ms,
                 "sources": sources_out,
             }
         return {
-            "reply": "No documents uploaded yet, and `GROQ_API_KEY` is not set. Upload a PDF/MD/TXT document in the sidebar to test semantic vector search!",
+            "reply": "No documents uploaded yet, and `GROQ_API_KEY` is not set. Upload a PDF, Markdown, or TXT file to query ChromaDB.",
             "retrieval_latency_ms": retrieval_ms,
             "sources": [],
         }
 
     system_prompt = (
-        "You are 'Second Brain', an intelligent RAG knowledge assistant built by Arnav Sinha. "
+        "You are 'Second Brain', a retrieval-augmented knowledge assistant. "
         "Use the retrieved context chunks below to answer the user's question accurately and concisely. "
-        "Cite the source document name when referencing facts from the context. "
+        "Cite the source document name and chunk number when referencing facts from the context. "
         "If the context does not contain the answer, state clearly what is and isn't in the uploaded knowledge base.\n\n"
         f"Retrieved Context:\n{context if context else 'No documents uploaded yet.'}"
     )
 
-    models_to_try = [
-        "openai/gpt-oss-120b",
-        "openai/gpt-oss-20b",
-        "qwen/qwen3.8-27b",
-        "llama-3.3-70b-versatile",
-    ]
     last_err = None
-    for model_id in models_to_try:
+    for model_id in GROQ_MODELS:
         try:
             completion = groq_client.chat.completions.create(
                 model=model_id,
                 messages=[
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": request.message},
+                    {"role": "user", "content": query},
                 ],
                 temperature=0.3,
                 max_tokens=1024,
@@ -416,4 +482,6 @@ def chat_with_brain(request: ChatRequest):
 
 
 if __name__ == "__main__":
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+    host = os.environ.get("HOST", "127.0.0.1")
+    port = int(os.environ.get("PORT", "8000"))
+    uvicorn.run("main:app", host=host, port=port, reload=True)

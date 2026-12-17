@@ -1,7 +1,7 @@
-fastapi
-uvicorn
-pydantic
-python-multipart
-chromadb
-groq
-PyPDF2
+chromadb==1.5.9
+fastapi==0.141.1
+groq==1.7.0
+pydantic==2.13.5
+pypdf==7.4.0
+python-multipart==0.0.32
+uvicorn==0.54.0
