@@ -79,12 +79,16 @@ _chroma_db_path = os.environ.get(
 chroma_client = chromadb.PersistentClient(path=_chroma_db_path)
 
 
-def create_cosine_collection(client, name: str = DEFAULT_COLLECTION_NAME):
+def create_cosine_collection(
+    client,
+    name: str = DEFAULT_COLLECTION_NAME,
+    embedding_function=None,
+):
     """Return a ChromaDB collection configured with HNSW cosine distance."""
-    return client.get_or_create_collection(
-        name=name,
-        metadata={"hnsw:space": "cosine"},
-    )
+    kwargs = {"name": name, "metadata": {"hnsw:space": "cosine"}}
+    if embedding_function is not None:
+        kwargs["embedding_function"] = embedding_function
+    return client.get_or_create_collection(**kwargs)
 
 
 collection = create_cosine_collection(chroma_client)

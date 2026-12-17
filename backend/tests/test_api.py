@@ -1,8 +1,11 @@
+import hashlib
+import math
 import os
 import sys
 import tempfile
 
 import chromadb
+from chromadb.api.types import Documents, EmbeddingFunction, Embeddings
 from fastapi.testclient import TestClient
 import pytest
 
@@ -16,6 +19,28 @@ os.environ.setdefault("CHROMA_DB_PATH", os.path.join(tempfile.gettempdir(), "sb_
 import main  # noqa: E402
 
 
+class DeterministicTestEF(EmbeddingFunction[Documents]):
+    """Offline deterministic bag-of-words embedding function for fast CI API tests."""
+
+    def __init__(self) -> None:
+        pass
+
+    def __call__(self, input: Documents) -> Embeddings:
+        vecs: list[list[float]] = []
+        for doc in input:
+            v = [0.0] * 32
+            for tok in doc.lower().split():
+                idx = int.from_bytes(hashlib.sha256(tok.encode("utf-8")).digest()[:4], "little") % 32
+                v[idx] += 1.0
+            norm = math.sqrt(sum(x * x for x in v)) or 1.0
+            vecs.append([x / norm for x in v])
+        return vecs
+
+    @staticmethod
+    def name() -> str:
+        return "deterministic_test_ef"
+
+
 @pytest.fixture()
 def client(monkeypatch):
     """Provide a TestClient backed by an isolated in-memory ChromaDB cosine collection."""
@@ -25,7 +50,11 @@ def client(monkeypatch):
         ephemeral.delete_collection(col_name)
     except Exception:
         pass
-    test_col = main.create_cosine_collection(ephemeral, name=col_name)
+    test_col = main.create_cosine_collection(
+        ephemeral,
+        name=col_name,
+        embedding_function=DeterministicTestEF(),
+    )
     monkeypatch.setattr(main, "collection", test_col)
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
     with TestClient(main.app) as c:
